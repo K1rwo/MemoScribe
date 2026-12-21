@@ -21,6 +21,7 @@ final class Job: ObservableObject, Identifiable {
     @Published var failed = false
     @Published var savedTo: URL?
     @Published var recordedAt = ""
+    @Published var errorDetail = ""
     init(source: URL) { self.source = source }
     var waiting: Bool { !done && !failed && status == "排队中" }
 }
@@ -41,6 +42,14 @@ final class Transcriber: ObservableObject {
             jobs.append(j)
             if selected == nil { selected = j.id }
         }
+        runNext()
+    }
+
+    func retry(_ job: Job) {
+        job.failed = false
+        job.errorDetail = ""
+        job.progress = 0
+        job.status = "排队中"
         runNext()
     }
 
@@ -89,7 +98,7 @@ final class Transcriber: ObservableObject {
         if let p = lang.prompt { args += ["--prompt", p, "--carry-initial-prompt"] }
         args.append(wav.path)
 
-        let ok = await runProcess(cli, args) { line in
+        let onLine: @Sendable (String) -> Void = { line in
             // whisper-cli 会打印："whisper_print_progress_callback: progress =  45%"
             guard let r = line.range(of: "progress =") else { return }
             let n = Double(line[r.upperBound...].trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "%", with: "")) ?? 0
@@ -98,9 +107,20 @@ final class Transcriber: ObservableObject {
                 job.status = "正在转文字… \(Int(n))%"
             }
         }
-        guard ok, let raw = try? String(contentsOf: outBase.appendingPathExtension("txt"), encoding: .utf8) else {
+        let txt = outBase.appendingPathExtension("txt")
+        var result = await runProcess(cli, args, onLine: onLine)
+        if !result.ok || !FileManager.default.fileExists(atPath: txt.path) {
+            // 偶发失败（比如 GPU 一时被占用）时自动重试一次
+            Log.write("第一次转写失败，自动重试：\(job.source.lastPathComponent)\n" + result.summary)
+            job.status = "出了点问题，正在重试…"
+            job.progress = 0
+            result = await runProcess(cli, args, onLine: onLine)
+        }
+        guard result.ok, let raw = try? String(contentsOf: txt, encoding: .utf8) else {
+            Log.write("转写失败：\(job.source.lastPathComponent)\n参数：\(args.joined(separator: " "))\n" + result.summary)
             job.failed = true
             job.status = "转写失败"
+            job.errorDetail = result.summary
             return
         }
 
@@ -130,7 +150,20 @@ final class Transcriber: ObservableObject {
         return (try? text.write(to: fallback, atomically: true, encoding: .utf8)) != nil ? fallback : nil
     }
 
-    private static func runProcess(_ exe: URL, _ args: [String], onLine: @escaping @Sendable (String) -> Void) async -> Bool {
+    struct RunResult: Sendable {
+        var ok: Bool
+        var code: Int32
+        var signaled = false
+        var tail: [String]
+        var summary: String {
+            let reason = code == -1 ? "无法启动 whisper-cli"
+                : signaled ? "whisper-cli 被系统中止（信号 \(code)）" : "whisper-cli 退出码 \(code)"
+            let lines = tail.filter { !$0.contains("progress =") }.suffix(8)
+            return ([reason] + lines).joined(separator: "\n")
+        }
+    }
+
+    private static func runProcess(_ exe: URL, _ args: [String], onLine: @escaping @Sendable (String) -> Void) async -> RunResult {
         await withCheckedContinuation { cont in
             let p = Process()
             p.executableURL = exe
@@ -142,9 +175,14 @@ final class Transcriber: ObservableObject {
             pipe.fileHandleForReading.readabilityHandler = { h in splitter.feed(h.availableData) }
             p.terminationHandler = { proc in
                 pipe.fileHandleForReading.readabilityHandler = nil
-                cont.resume(returning: proc.terminationStatus == 0)
+                splitter.feed((try? pipe.fileHandleForReading.readToEnd()) ?? Data())
+                let sig = proc.terminationReason == .uncaughtSignal
+                cont.resume(returning: RunResult(ok: !sig && proc.terminationStatus == 0,
+                                                 code: proc.terminationStatus, signaled: sig, tail: splitter.tail))
             }
-            do { try p.run() } catch { cont.resume(returning: false) }
+            do { try p.run() } catch {
+                cont.resume(returning: RunResult(ok: false, code: -1, tail: [error.localizedDescription]))
+            }
         }
     }
 
@@ -180,7 +218,9 @@ final class Transcriber: ObservableObject {
 
 private final class LineSplitter: @unchecked Sendable {
     private var buf = Data()
+    private var lastLines: [String] = []
     private let lock = NSLock()
+    var tail: [String] { lock.lock(); defer { lock.unlock() }; return lastLines }
     private let onLine: @Sendable (String) -> Void
     init(_ onLine: @escaping @Sendable (String) -> Void) { self.onLine = onLine }
     func feed(_ d: Data) {
@@ -190,7 +230,25 @@ private final class LineSplitter: @unchecked Sendable {
         while let i = buf.firstIndex(where: { $0 == 10 || $0 == 13 }) {
             let line = String(decoding: buf[buf.startIndex..<i], as: UTF8.self)
             buf.removeSubrange(buf.startIndex...i)
+            if !line.trimmingCharacters(in: .whitespaces).isEmpty {
+                lastLines.append(line); if lastLines.count > 40 { lastLines.removeFirst() }
+            }
             onLine(line)
+        }
+    }
+}
+
+/// 日志：~/Library/Logs/MemoScribe/MemoScribe.log，方便用户反馈问题
+enum Log {
+    static let url = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("Logs/MemoScribe/MemoScribe.log")
+    static func write(_ message: String) {
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let line = "[\(ISO8601DateFormatter().string(from: Date()))] \(message)\n\n"
+        if let h = try? FileHandle(forWritingTo: url) {
+            h.seekToEndOfFile(); h.write(Data(line.utf8)); try? h.close()
+        } else {
+            try? line.write(to: url, atomically: true, encoding: .utf8)
         }
     }
 }

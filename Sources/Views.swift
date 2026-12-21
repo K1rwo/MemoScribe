@@ -224,6 +224,20 @@ struct DetailView: View {
                             ProgressView(value: job.progress).frame(width: 260)
                         }
                         Text(job.status).foregroundStyle(.secondary)
+                        if job.failed {
+                            if !job.errorDetail.isEmpty {
+                                ScrollView {
+                                    Text(job.errorDetail).font(.system(.caption, design: .monospaced))
+                                        .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(8)
+                                }
+                                .frame(maxWidth: 520, maxHeight: 140)
+                                .background(Color(nsColor: .textBackgroundColor)).clipShape(RoundedRectangle(cornerRadius: 6))
+                            }
+                            HStack {
+                                Button("重试") { Transcriber.shared.retry(job) }.buttonStyle(.borderedProminent)
+                                Button("打开日志") { NSWorkspace.shared.activateFileViewerSelecting([Log.url]) }
+                            }
+                        }
                     }
                     Spacer()
                 }
